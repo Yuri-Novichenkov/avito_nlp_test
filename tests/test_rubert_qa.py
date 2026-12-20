@@ -7,7 +7,6 @@ from scripts.rubert_qa import BASE, DATA, OUT, REV, make_windows, split_train
 class TestQA(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """Загружает токенизатор один раз для всех проверок"""
         if (OUT / 'tokenizer.json').exists():
             cls.tok = AutoTokenizer.from_pretrained(OUT, local_files_only=True)
 
@@ -18,7 +17,6 @@ class TestQA(unittest.TestCase):
             cls.tok = AutoTokenizer.from_pretrained('cointegrated/rubert-tiny2', revision=REV)
 
     def test_long_dialogue(self):
-        """Проверяет извлечение из длинного диалога с одинаковой ценой у обеих сторон"""
         price = '12,5к'
 
         messages = [
@@ -40,7 +38,6 @@ class TestQA(unittest.TestCase):
                 self.assertEqual(messages[2]['text'][loc[a][1]:loc[b][2]], price)
 
     def test_digit_boundaries_and_no_answer(self):
-        """Проверяет границы числа и обработку диалогов без ответа"""
         row = dict(vertical='Goods', messages=[dict(text='15000', side=False)])
         train = pd.DataFrame([dict(row, target='500'), dict(row, target='NONE')])
         windows = make_windows(train, self.tok, training=True)
@@ -49,7 +46,6 @@ class TestQA(unittest.TestCase):
         self.assertEqual(len(make_windows(train.drop(columns='target'), self.tok)), 2)
 
     def test_split(self):
-        """Проверяет отсутствие общих переписок между выборками"""
         train = pd.read_csv(DATA / 'train.csv', dtype=str)
         val = pd.read_csv(DATA / 'val.csv', dtype=str)
         fit, dev = split_train(train, val)

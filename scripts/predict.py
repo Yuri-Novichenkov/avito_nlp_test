@@ -9,20 +9,17 @@ from scripts import rubert_qa as qa
 
 
 def predict_test(frame, model_dir):
-    """Возвращает исходный фрагмент цены или NONE для каждого диалога"""
     config = json.loads((model_dir / 'selection.json').read_text(encoding='utf-8'))
     tokenizer = qa.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     model = qa.BertForQuestionAnswering.from_pretrained(model_dir, local_files_only=True).to(qa.DEVICE)
     windows = qa.make_windows(frame, tokenizer)
     candidates, scores = qa.decode(model, frame, windows)
 
-    #Используем тот же порог который был выбран на внутренней выборке
     prices = np.where(scores >= config['threshold'], candidates, 'NONE')
     return frame[['chat_id']].assign(target_price=prices)
 
 
 def validate_answer(frame, answer):
-    """Проверяет идентификаторы и наличие каждой цены в сообщениях покупателя"""
     if list(answer.columns) != ['chat_id', 'target_price']:
         raise ValueError('Неверные столбцы ответа')
     if not answer.chat_id.equals(frame.chat_id) or not answer.chat_id.is_unique or answer.chat_id.eq('').any():
@@ -35,7 +32,6 @@ def validate_answer(frame, answer):
 
 
 def main():
-    """Загружает тестовые диалоги и проверяет результат после записи CSV"""
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, default=qa.ROOT / 'answer.csv')
     args = parser.parse_args()
@@ -45,7 +41,6 @@ def main():
     answer = predict_test(frame, qa.ROOT / 'artifacts' / 'rubert_base_qa')
     validate_answer(frame, answer)
 
-    #Сохраняем ведущие нули идентификаторов и запятые внутри цен
     answer.to_csv(args.output, index=False, encoding='utf-8')
     restored = pd.read_csv(args.output, dtype=str, keep_default_na=False)
     if not restored.equals(answer):

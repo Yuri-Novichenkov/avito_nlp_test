@@ -26,7 +26,6 @@ DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 def split_train(train, val):
     """Очищает обучающие данные и выделяет внутреннюю выборку с учётом вертикали и наличия цены"""
-    #Удаляем все варианты противоречивой разметки до удаления дублей
     conflict = train.groupby('payload').target.transform('nunique').gt(1)
     overlap = train.payload.isin(val.payload) | train.chat_id.isin(val.chat_id)
     clean = train.loc[~conflict & ~overlap].drop_duplicates('payload')
@@ -85,7 +84,6 @@ def make_windows(frame, tokenizer, training=False):
             ids.append(sep)
             offsets.append(None)
 
-        #Пропускаем только обучающие примеры без точного выравнивания
         if pattern and not spans:
             skipped += 1
             continue
@@ -132,13 +130,11 @@ def batches(windows, batch_size, shuffle=False):
             ids[i, :len(seq)] = seq
             valid[i, :len(seq)] = [x is not None for x in loc]
 
-        #Оставляем возможность выбрать NONE для любого окна
         valid[:, 0] = True
         yield group, torch.as_tensor(ids, device=DEVICE), torch.as_tensor(valid, device=DEVICE)
 
 
 def forward(model, ids, valid):
-    """Вычисляет оценки начала и конца фрагмента и маскирует недоступные позиции"""
     with torch.autocast('cuda', enabled=DEVICE == 'cuda'):
         output = model(input_ids=ids, attention_mask=ids.ne(0))
 
@@ -169,7 +165,6 @@ def decode(model, frame, windows):
                         break
                     score = start[a] + end[b] - null
                     if score > scores[idx]:
-                        #Копируем исходный текст для сохранения регистра и внутренних пробелов
                         text = messages[idx][turn]['text'][left:loc[b][2]].strip()
                         if text:
                             answers[idx], scores[idx] = text, score
@@ -177,7 +172,6 @@ def decode(model, frame, windows):
 
 
 def evaluate(frame, pred):
-    """Считает точные совпадения и метрики отдельно по вертикалям"""
     rows = {}
     for v, part in frame.groupby('vertical'):
         guess, gold = pred[part.index], part.target.to_numpy()
@@ -191,8 +185,6 @@ def evaluate(frame, pred):
 
 
 def calibrate(dev, answers, scores):
-    """Выбирает общий порог с максимальным средним F1 на внутренней выборке"""
-    #Каждая вертикаль имеет одинаковый вес при выборе порога
     grid = np.arange(-8, 8.1, .25)
     accepted = scores[:, None] >= grid
 
@@ -213,7 +205,6 @@ def calibrate(dev, answers, scores):
 
 def train_model(train, dev, epochs, base=False):
 
-    """Дообучает модель и сохраняет веса и порог лучшей эпохи"""
     local = BASE.parent / 'rubert-base' if base else BASE
     remote = 'DeepPavlov/rubert-base-cased' if base else 'cointegrated/rubert-tiny2'
     source = local if local.is_dir() else remote
@@ -279,7 +270,6 @@ def train_model(train, dev, epochs, base=False):
         history.append(report)
 
         print(report, flush=True)
-        #Сохраняем порог вместе с весами соответствующей эпохи
         if dev_f1 > best:
             best = dev_f1
 
@@ -291,7 +281,6 @@ def train_model(train, dev, epochs, base=False):
 
 
 def main():
-    """Запускает обучение или загружает сохранённые веса для оценки на валидации"""
     global OUT
     parser = argparse.ArgumentParser()
     parser.add_argument('--model', choices=['tiny2', 'base'], default='tiny2')
@@ -311,7 +300,6 @@ def main():
     OUT.mkdir(exist_ok=True, parents=True)
 
     def read(name):
-        """Читает диалоги со строковыми идентификаторами и разбирает сообщения"""
         df = pd.read_csv(DATA/name, dtype=str, keep_default_na=False)
         df['messages'] = df.payload.map(json.loads)
         return df
