@@ -20,12 +20,16 @@ REV = 'e8ed3b0c8bbf4fb6984c3de043bf7d2f4e5969ae'
 BASE_REV = '4036cab694767a299f2b9e6492909664d9414229'
 CATEGORIES = dict(Goods='товары', Services='услуги', Realty='недвижимость', Transport='транспорт')
 LIMIT, OVERLAP, MAX_ANSWER = 256, 48, 16
+TRAIN_BATCH_SIZE = 32
+BASE_MICROBATCH_TOKENS = 3072
+BASE_EVAL_BATCH = 24
+TINY_EVAL_BATCH = 48
+THRESHOLDS = np.arange(-8, 8.25, 0.25)
 
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
 def split_train(train, val):
-    """Очищает обучающие данные и выделяет внутреннюю выборку с учётом вертикали и наличия цены"""
     conflict = train.groupby('payload').target.transform('nunique').gt(1)
     overlap = train.payload.isin(val.payload) | train.chat_id.isin(val.chat_id)
     clean = train.loc[~conflict & ~overlap].drop_duplicates('payload')
@@ -36,10 +40,18 @@ def split_train(train, val):
     return clean.drop(dev.index).reset_index(drop=True), dev.reset_index(drop=True)
 
 
-def make_windows(frame, tokenizer, training=False):
-    """Возвращает окна с индексом диалога токенами границами исходного текста и позициями ответа"""
-    cls, sep = tokenizer.cls_token_id, tokenizer.sep_token_id
+def target_spans(text, pattern, bounds, offset):
+    starts = {left: offset + i for i, (left, _) in enumerate(bounds)}
+    ends = {right: offset + i for i, (_, right) in enumerate(bounds)}
+    for match in pattern.finditer(text):
+        first = starts.get(match.start())
+        last = ends.get(match.end())
+        if first is not None and last is not None and last - first < MAX_ANSWER:
+            yield first, last
 
+
+def make_windows(frame, tokenizer, training=False):
+    sep = tokenizer.sep_token_id
     prefixes = {v: tokenizer.encode(f'{name}. Сколько готов заплатить покупатель?')
                 for v, name in CATEGORIES.items()}
 
@@ -68,19 +80,13 @@ def make_windows(frame, tokenizer, training=False):
             bounds = enc['offset_mapping'][i]
             ids.extend(enc['input_ids'][i])
 
-            #Сохраняем текст продавца в контексте и запрещаем выбирать из него ответ
+            #Маскируем позиции продавца
             if msg['side']:
                 offsets.extend([None] * len(bounds))
             else:
-                offsets.extend((i, a, b) for a, b in bounds)
+                offsets.extend((i, left, right) for left, right in bounds)
                 if pattern:
-                    starts = {a: start+k for k, (a, _) in enumerate(bounds)}
-                    ends = {b: start+k for k, (_, b) in enumerate(bounds)}
-                    for hit in pattern.finditer(texts[i]):
-                        if hit.start() in starts and hit.end() in ends:
-                            l, r = starts[hit.start()], ends[hit.end()]
-                            if r-l < MAX_ANSWER:
-                                spans.append((l, r))
+                    spans.extend(target_spans(texts[i], pattern, bounds, start))
             ids.append(sep)
             offsets.append(None)
 
@@ -90,17 +96,17 @@ def make_windows(frame, tokenizer, training=False):
 
         width = LIMIT - len(prefix) - 1
 
-        for left in range(0, len(ids), width-OVERLAP):
+        for left in range(0, len(ids), width - OVERLAP):
             right = left + width
             seq = prefix + ids[left:right] + [sep]
 
             loc = [None] * len(prefix) + offsets[left:right] + [None]
-            #Нулевая позиция соответствует CLS и означает отсутствие ответа в окне
+            #Без ответа обе границы указывают на CLS
             labels = (0, 0)
-
-            for l, r in spans:
-                if left <= l and r < right:
-                    labels = (l-left+len(prefix), r-left+len(prefix))
+            shift = len(prefix) - left
+            for first, last in spans:
+                if left <= first and last < right:
+                    labels = (first + shift, last + shift)
 
             if any(loc):
                 windows.append((row.Index, seq, loc, labels))
@@ -108,21 +114,19 @@ def make_windows(frame, tokenizer, training=False):
             if right >= len(ids):
                 break
 
-    print(f'Диалогов {len(frame)} окон {len(windows)} пропущено обучающих примеров с ценой {skipped}', flush=True)
+    print(f'Диалогов {len(frame)}, окон {len(windows)}, пропущено {skipped}', flush=True)
     return windows
 
 
 def batches(windows, batch_size, shuffle=False):
-
-    """Группирует окна по длине и строит маску допустимых позиций ответа"""
     order = sorted(windows, key=lambda w: len(w[1]))
-    groups = [order[i:i+batch_size] for i in range(0, len(order), batch_size)]
+    groups = [order[i:i + batch_size] for i in range(0, len(order), batch_size)]
 
     if shuffle:
         random.shuffle(groups)
 
     for group in groups:
-        size = (max(len(w[1]) for w in group)+7)//8*8
+        size = (len(group[-1][1]) + 7) // 8 * 8
         ids = np.zeros((len(group), size), dtype=np.int64)
         valid = np.zeros_like(ids, dtype=bool)
 
@@ -143,31 +147,30 @@ def forward(model, ids, valid):
 
 
 @torch.inference_mode()
-def decode(model, frame, windows):
-    """Возвращает лучший фрагмент каждого диалога и разность его оценки с оценкой пустого ответа"""
+def decode(model, frame, windows, batch_size=BASE_EVAL_BATCH):
     model.eval()
     scores = np.full(len(frame), -np.inf)
-
     answers = np.full(len(frame), 'NONE', dtype=object)
     messages = frame.messages.tolist()
 
-    for group, ids, valid in batches(windows, 24 if model.config.num_hidden_layers == 12 else 48):
+    for group, ids, valid in batches(windows, batch_size):
         logits = forward(model, ids, valid).cpu().numpy()
-        for (idx, _, loc, _), (start, end) in zip(group, logits):
-            #Сравниваем каждый фрагмент с пустым ответом внутри того же окна
-            null = start[0]+end[0]
-            for a, pos in enumerate(loc):
-                if pos is None:
+        for (idx, _, positions, _), (start_logits, end_logits) in zip(group, logits):
+            null_score = start_logits[0] + end_logits[0]
+            for first, position in enumerate(positions):
+                if position is None:
                     continue
-                turn, left, _ = pos
-                for b in range(a, min(a+MAX_ANSWER, len(loc))):
-                    if loc[b] is None or loc[b][0] != turn:
+                turn, left, _ = position
+                text = messages[idx][turn]['text']
+                for last in range(first, min(first + MAX_ANSWER, len(positions))):
+                    end = positions[last]
+                    if end is None or end[0] != turn:
                         break
-                    score = start[a] + end[b] - null
+                    score = start_logits[first] + end_logits[last] - null_score
                     if score > scores[idx]:
-                        text = messages[idx][turn]['text'][left:loc[b][2]].strip()
-                        if text:
-                            answers[idx], scores[idx] = text, score
+                        candidate = text[left:end[2]].strip()
+                        if candidate:
+                            answers[idx], scores[idx] = candidate, score
     return answers, scores
 
 
@@ -185,8 +188,7 @@ def evaluate(frame, pred):
 
 
 def calibrate(dev, answers, scores):
-    grid = np.arange(-8, 8.1, .25)
-    accepted = scores[:, None] >= grid
+    accepted = scores[:, None] >= THRESHOLDS
 
     gold = dev.target.to_numpy()
     correct = ((answers == gold) & (gold != 'NONE'))[:, None]
@@ -200,11 +202,17 @@ def calibrate(dev, answers, scores):
 
     macro = np.mean(f1, axis=0)
 
-    return float(macro.max()), float(grid[macro.argmax()])
+    return float(macro.max()), float(THRESHOLDS[macro.argmax()])
+
+
+def model_dir(base):
+    return ROOT / 'artifacts' / 'rubert_base_qa' if base else OUT
 
 
 def train_model(train, dev, epochs, base=False):
-
+    output_dir = model_dir(base)
+    output_dir.mkdir(exist_ok=True, parents=True)
+    eval_batch = BASE_EVAL_BATCH if base else TINY_EVAL_BATCH
     local = BASE.parent / 'rubert-base' if base else BASE
     remote = 'DeepPavlov/rubert-base-cased' if base else 'cointegrated/rubert-tiny2'
     source = local if local.is_dir() else remote
@@ -212,24 +220,25 @@ def train_model(train, dev, epochs, base=False):
 
     tok = AutoTokenizer.from_pretrained(source, **opts)
     net = BertForQuestionAnswering.from_pretrained(source, weights_only=True, **opts).to(DEVICE)
-    print('layers', net.config.num_hidden_layers, 'trainable', sum(p.numel() for p in net.parameters() if p.requires_grad), flush=True)
+    trainable = sum(param.numel() for param in net.parameters() if param.requires_grad)
+    print('Слоёв', net.config.num_hidden_layers, 'Обучаемых параметров', trainable, flush=True)
 
     assert tok.is_fast and tok.pad_token_id == 0
 
     training = make_windows(train, tok, True)
     validation = make_windows(dev, tok)
 
-    batch_size = 32
-    steps = ((len(training)+batch_size-1)//batch_size)*epochs
-    optim = torch.optim.AdamW(net.parameters(), lr=3e-5 if base else 7e-5, weight_decay=.01, fused=DEVICE=='cuda')
-    sched = get_linear_schedule_with_warmup(optim, int(.08*steps), steps)
-    scaler = torch.amp.GradScaler('cuda', enabled=DEVICE=='cuda')
+    batch_size = TRAIN_BATCH_SIZE
+    steps = ((len(training) + batch_size - 1) // batch_size) * epochs
+    optim = torch.optim.AdamW(net.parameters(), lr=3e-5 if base else 7e-5,
+                              weight_decay=0.01, fused=DEVICE == 'cuda')
+    sched = get_linear_schedule_with_warmup(optim, int(0.08 * steps), steps)
+    scaler = torch.amp.GradScaler('cuda', enabled=DEVICE == 'cuda')
 
     best = -1
     history = []
 
-    for epoch in range(1, epochs+1):
-
+    for epoch in range(1, epochs + 1):
         net.train()
         losses = []
 
@@ -240,10 +249,10 @@ def train_model(train, dev, epochs, base=False):
             optim.zero_grad(set_to_none=True)
 
             #Накапливаем градиенты по частям чтобы ограничить расход видеопамяти
-            micro = min(batch_size, 3072 // ids.shape[1]) if base else batch_size
+            micro = min(batch_size, BASE_MICROBATCH_TOKENS // ids.shape[1]) if base else batch_size
             batch_loss = 0
-            for a in range(0, len(batch), micro):
-                sl = slice(a, a+micro)
+            for start in range(0, len(batch), micro):
+                sl = slice(start, start + micro)
                 logits = forward(net, ids[sl], valid[sl])
                 loss = F.cross_entropy(logits.flatten(0, 1), labels[sl].flatten(),
                                        reduction='sum') / labels.numel()
@@ -263,7 +272,7 @@ def train_model(train, dev, epochs, base=False):
                 print(epoch, step, 'loss', round(torch.stack(losses[-100:]).mean().item(), 4),
                       'seconds', round(time.monotonic()-started), flush=True)
 
-        dev_f1, threshold = calibrate(dev, *decode(net, dev, validation))
+        dev_f1, threshold = calibrate(dev, *decode(net, dev, validation, eval_batch))
         report = dict(epoch=epoch, loss=torch.stack(losses).mean().item(),
                       dev_macro_f1=dev_f1, threshold=threshold, seconds=round(time.monotonic()-started, 1))
 
@@ -273,15 +282,37 @@ def train_model(train, dev, epochs, base=False):
         if dev_f1 > best:
             best = dev_f1
 
-            net.save_pretrained(OUT)
-            tok.save_pretrained(OUT)
+            net.save_pretrained(output_dir)
+            tok.save_pretrained(output_dir)
 
-            (OUT/'selection.json').write_text(json.dumps(report), encoding='utf8')
-        pd.DataFrame(history).to_csv(OUT/'history.csv', index=False)
+            (output_dir / 'selection.json').write_text(json.dumps(report), encoding='utf8')
+        pd.DataFrame(history).to_csv(output_dir / 'history.csv', index=False)
+
+
+def save_results(output, metrics, base):
+    if base:
+        name = 'RuBERT-base QA'
+        predictions = 'val_rubert_base_qa.csv'
+        previous = 'val_baseline_comparison_rubert.csv'
+        comparison = 'val_baseline_comparison_rubert_base.csv'
+    else:
+        name = 'RuBERT-tiny2 QA'
+        predictions = 'val_rubert_qa.csv'
+        previous = 'val_baseline_comparison_catboost.csv'
+        comparison = 'val_baseline_comparison_rubert.csv'
+
+    output.to_csv(DATA / predictions, index=False)
+    metrics.to_csv(model_dir(base) / 'val_metrics.csv')
+
+    if (DATA / previous).exists():
+        table = pd.read_csv(DATA / previous, index_col=0)
+    else:
+        table = pd.DataFrame(columns=[*metrics.index, 'Macro-F1'])
+    table.loc[name] = {**metrics.f1.to_dict(), 'Macro-F1': metrics.f1.mean()}
+    table.to_csv(DATA / comparison)
 
 
 def main():
-    global OUT
     parser = argparse.ArgumentParser()
     parser.add_argument('--model', choices=['tiny2', 'base'], default='tiny2')
     parser.add_argument('--epochs', type=int)
@@ -289,15 +320,14 @@ def main():
 
     args = parser.parse_args()
     base = args.model == 'base'
-    if base:
-        OUT = ROOT / 'artifacts' / 'rubert_base_qa'
+    output_dir = model_dir(base)
+    eval_batch = BASE_EVAL_BATCH if base else TINY_EVAL_BATCH
 
     set_seed(42)
 
     torch.set_num_threads(4)
 
     print(DEVICE, torch.__version__, flush=True)
-    OUT.mkdir(exist_ok=True, parents=True)
 
     def read(name):
         df = pd.read_csv(DATA/name, dtype=str, keep_default_na=False)
@@ -309,13 +339,13 @@ def main():
     if not args.eval_only:
         train_model(*split_train(read('train.csv'), val), args.epochs or (3 if base else 5), base)
 
-    report = json.loads((OUT/'selection.json').read_text(encoding='utf8'))
+    report = json.loads((output_dir / 'selection.json').read_text(encoding='utf8'))
 
-    model = BertForQuestionAnswering.from_pretrained(OUT).to(DEVICE)
-    tokenizer = AutoTokenizer.from_pretrained(OUT)
+    model = BertForQuestionAnswering.from_pretrained(output_dir).to(DEVICE)
+    tokenizer = AutoTokenizer.from_pretrained(output_dir)
 
     inputs = val.drop(columns='target')
-    answers, scores = decode(model, inputs, make_windows(inputs, tokenizer))
+    answers, scores = decode(model, inputs, make_windows(inputs, tokenizer), eval_batch)
     pred = np.where(scores >= report['threshold'], answers, 'NONE')
 
     assert all(p and (p == 'NONE' or any(not m['side'] and p in m['text'] for m in chat))
@@ -328,13 +358,7 @@ def main():
 
     assert output.chat_id.is_unique
 
-    output.to_csv(DATA/('val_rubert_base_qa.csv' if base else 'val_rubert_qa.csv'), index=False)
-
-    metrics.to_csv(OUT/'val_metrics.csv')
-    prev = DATA/('val_baseline_comparison_rubert.csv' if base else 'val_baseline_comparison_catboost.csv')
-    previous = pd.read_csv(prev, index_col=0) if prev.exists() else pd.DataFrame(columns=[*metrics.index, 'Macro-F1'])
-    previous.loc['RuBERT-base QA' if base else 'RuBERT-tiny2 QA'] = {**metrics.f1.to_dict(), 'Macro-F1': metrics.f1.mean()}
-    previous.to_csv(DATA/('val_baseline_comparison_rubert_base.csv' if base else 'val_baseline_comparison_rubert.csv'))
+    save_results(output, metrics, base)
 
 
 if __name__ == '__main__':
